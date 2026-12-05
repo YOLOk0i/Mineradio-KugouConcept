@@ -21,6 +21,24 @@ function detailRow(label, value) {
   value = value == null || value === '' ? '未知' : value;
   return '<div class="detail-k">' + escHtml(label) + '</div><div class="detail-v">' + escHtml(String(value)) + '</div>';
 }
+// 可点击的详情行：专辑/歌手这类有明确下钻目标的字段用按钮渲染，
+// 既能鼠标点，也能用 Tab 聚焦后回车触发，避免看起来像纯文本点不动。
+function detailRowLink(label, value, action, title) {
+  value = value == null || value === '' ? '未知' : value;
+  return '<div class="detail-k">' + escHtml(label) + '</div>' +
+    '<div class="detail-v"><button type="button" title="' + escHtml(title || '') + '" ' +
+    'style="all:unset;box-sizing:border-box;max-width:100%;cursor:pointer;display:inline-block;' +
+    'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:top;' +
+    'color:rgba(var(--fc-accent-rgb),.96);border-bottom:1px dotted rgba(var(--fc-accent-rgb),.55)" ' +
+    'onclick="' + action + '">' + escHtml(String(value)) + '</button></div>';
+}
+function detailChipButton(label, action, title) {
+  // 只补按钮在 UA 样式里被写死的字体族，字号/内边距/边框全部交给 .detail-chip，
+  // 保证与旁边的普通 chip（如“酷狗概念版”）完全一致。
+  return '<button type="button" class="detail-chip" title="' + escHtml(title || '') + '" ' +
+    'style="cursor:pointer;font-family:inherit" ' +
+    'onclick="' + action + '">' + escHtml(label) + '</button>';
+}
 function currentArtistNames(song) {
   var text = String((song && song.artist) || '').trim();
   if (!text) return [];
@@ -51,6 +69,15 @@ function artistNameMatches(expectedNames, actualName) {
 }
 function currentArtistId(song) {
   if (!song) return '';
+  // 酷狗概念版：搜索结果/歌单曲目已经带 author_id，可直接打开歌手主页。
+  if (songProviderKey(song) === 'kugou') {
+    if (song.artistId) return String(song.artistId);
+    var kugouArtistList = song.artists || [];
+    for (var k = 0; k < kugouArtistList.length; k++) {
+      if (kugouArtistList[k] && kugouArtistList[k].id) return String(kugouArtistList[k].id);
+    }
+    return '';
+  }
   if (!isCloudSong(song)) return '';
   if (song.artistId) return String(song.artistId);
   var artists = song.artists || [];
@@ -102,11 +129,15 @@ function albumDetailUrlForSong(song) {
     var albumId = song && (song.albumId || song.album_id || '');
     return albumId ? '/api/album/detail?id=' + encodeURIComponent(albumId) + '&limit=120' : '';
   }
+  if (provider === 'kugou') {
+    var kugouAlbumId = song && (song.albumId || song.album_id || '');
+    return kugouAlbumId ? '/api/kugou/album/detail?id=' + encodeURIComponent(kugouAlbumId) + '&limit=120' : '';
+  }
   return '';
 }
 function albumDetailMissingText(song) {
   var provider = songProviderKey(song);
-  if (provider === 'kugou') return '当前酷狗歌曲缺少稳定专辑详情接口，暂不能按当前音源打开专辑。';
+  if (provider === 'kugou') return '当前酷狗歌曲缺少专辑 ID，重新搜索或播放新版结果后再打开专辑。';
   if (provider === 'qishui') return '汽水当前作为匹配源接入，暂不能按当前音源打开专辑详情。';
   return '当前歌曲缺少可用专辑 ID，重新搜索或播放新版结果后再打开专辑。';
 }
@@ -311,6 +342,22 @@ function detailCommentsConfig(song) {
       id: song.id,
     };
   }
+  if (provider === 'kugou') {
+    var kugouMixId = song.mixSongId || song.mixsongid || song.albumAudioId || song.album_audio_id || '';
+    var kugouCommentTitle = song.name ? ('酷狗评论 · ' + song.name) : '酷狗评论';
+    if (!kugouMixId) {
+      return { provider: 'kugou', title: kugouCommentTitle, readUrl: '', writeUrl: '', canWrite: false };
+    }
+    return {
+      provider: 'kugou',
+      title: kugouCommentTitle,
+      readUrl: '/api/kugou/song/comments?mixsongid=' + encodeURIComponent(kugouMixId) + '&limit=18',
+      writeUrl: '/api/kugou/song/comments',
+      canWrite: true,
+      id: kugouMixId,
+      name: song.name || '',
+    };
+  }
   return null;
 }
 function renderDetailCommentComposer(config) {
@@ -359,7 +406,7 @@ async function submitDetailComment() {
     var result = await apiJson(config.writeUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: config.id, content: content })
+      body: JSON.stringify({ id: config.id, content: content, name: config.name || '' })
     });
     if (!result || result.error || result.success === false || result.created === false) {
       throw new Error(result && (result.message || result.error) || 'COMMENT_CREATE_FAILED');
@@ -452,6 +499,7 @@ function openTrackDetailModal(type, songOverride) {
       album: { name: albumTitle, cover: cover, artist: song.artist || '', id: song.albumId || song.album_id || '', albumMid: song.albumMid || song.albummid || '' },
       songs: [],
     };
+    var albumLinkable = songProviderKey(song) === 'kugou' || songProviderKey(song) === 'qq' || songProviderKey(song) === 'netease';
     heading.textContent = '专辑详情';
     body.innerHTML =
       '<div class="detail-hero">' + coverHtml +
@@ -461,7 +509,9 @@ function openTrackDetailModal(type, songOverride) {
       '<div class="detail-grid">' +
       detailRow('当前歌曲', title) +
       detailRow('专辑', albumTitle) +
-      detailRow('歌手', song.artist || '未知歌手') +
+      (albumLinkable
+        ? detailRowLink('歌手', song.artist || '未知歌手', 'openArtistDetailForSong(detailCommentSong)', '打开歌手主页')
+        : detailRow('歌手', song.artist || '未知歌手')) +
       detailRow('来源', songSourceLabel(song)) +
       '</div>' +
       '<div class="detail-chip-row">' +
@@ -524,17 +574,21 @@ function openTrackDetailModal(type, songOverride) {
   } else if (type === 'artist') {
     var artistId = currentArtistId(song);
     var qqArtistMid = currentQQArtistMid(song);
+    var artistProvider = songProviderKey(song);
     var artistDetailUrl = artistId
-      ? ('/api/artist/detail?id=' + encodeURIComponent(artistId) + '&limit=36')
+      ? ((artistProvider === 'kugou' ? '/api/kugou/artist/detail?id=' : '/api/artist/detail?id=')
+        + encodeURIComponent(artistId) + '&limit=36')
       : (qqArtistMid ? ('/api/qq/artist/detail?mid=' + encodeURIComponent(qqArtistMid) + '&limit=36') : '');
     var artistName = artists.join(' / ') || song.artist || '未知歌手';
     var artistNamesForMatch = artists.length ? artists : (song.artist ? [song.artist] : []);
     var artistInitial = artistName && artistName !== '未知歌手' ? artistName.slice(0, 1) : '歌';
     var artistCoverHtml = '<div id="artist-detail-cover" class="detail-cover detail-artist-avatar">' + escHtml(artistInitial) + '</div>';
-    var artistEmptyText = songProviderKey(song) === 'qq'
+    var artistEmptyText = artistProvider === 'qq'
       ? '当前 QQ 歌曲缺少 singerMid，无法打开 QQ 歌手主页。'
-      : '当前歌曲缺少可用的歌手主页信息';
-    var artistLoadingText = songProviderKey(song) === 'qq' ? '正在载入 QQ 歌手主页...' : '正在载入歌手主页...';
+      : (artistProvider === 'kugou' ? '当前酷狗歌曲缺少歌手 ID，重新搜索或播放新版结果后再打开歌手主页。' : '当前歌曲缺少可用的歌手主页信息');
+    var artistLoadingText = artistProvider === 'qq' ? '正在载入 QQ 歌手主页...' : '正在载入歌手主页...';
+    var artistLinkable = artistProvider === 'kugou' || artistProvider === 'qq' || artistProvider === 'netease';
+    var artistAlbumName = song.album || (song.type === 'podcast' ? (song.radioName || 'Podcast') : '未知');
     heading.textContent = '歌手详情';
     body.innerHTML =
       '<div class="detail-hero">' + artistCoverHtml +
@@ -544,7 +598,9 @@ function openTrackDetailModal(type, songOverride) {
       '<div class="detail-grid">' +
       detailRow('当前歌曲', title) +
       detailRow('关联歌手', artistName) +
-      detailRow('所属专辑', song.album || (song.type === 'podcast' ? (song.radioName || 'Podcast') : '未知')) +
+      (artistLinkable
+        ? detailRowLink('所属专辑', artistAlbumName, 'openAlbumDetailForSong(detailCommentSong)', '打开专辑详情')
+        : detailRow('所属专辑', artistAlbumName)) +
       detailRow('来源', songSourceLabel(song)) +
       '</div>' +
       '<div class="detail-chip-row">' + (artists.length ? artists.map(function (name) { return '<span class="detail-chip">' + escHtml(name) + '</span>'; }).join('') : '<span class="detail-chip">未知歌手</span>') + '</div>' +
@@ -586,6 +642,9 @@ function openTrackDetailModal(type, songOverride) {
     var detailCommentTitle = commentConfig ? commentConfig.title : (songSourceLabel(song) + '评论');
     var detailCanLoadComments = !!(commentConfig && commentConfig.readUrl);
     var detailEmptyText = detailCanLoadComments ? '暂无评论' : '当前平台暂无评论接口';
+    var detailProvider = songProviderKey(song);
+    var detailLinkable = detailProvider === 'kugou' || detailProvider === 'qq' || detailProvider === 'netease';
+    var detailAlbumName = song.album || (song.type === 'podcast' ? (song.radioName || 'Podcast') : '未知');
     body.innerHTML =
       '<div class="detail-hero">' + coverHtml +
       '<div style="min-width:0;flex:1"><div class="detail-title">' + escHtml(title) + '</div>' +
@@ -593,13 +652,19 @@ function openTrackDetailModal(type, songOverride) {
       '</div>' +
       '<div class="detail-grid">' +
       detailRow('歌曲名', title) +
-      detailRow('歌手', song.artist || '未知歌手') +
-      detailRow('专辑', song.album || (song.type === 'podcast' ? (song.radioName || 'Podcast') : '未知')) +
+      (detailLinkable
+        ? detailRowLink('歌手', song.artist || '未知歌手', 'openArtistDetailForSong(detailCommentSong)', '打开歌手主页')
+        : detailRow('歌手', song.artist || '未知歌手')) +
+      (detailLinkable
+        ? detailRowLink('专辑', detailAlbumName, 'openAlbumDetailForSong(detailCommentSong)', '打开专辑详情')
+        : detailRow('专辑', detailAlbumName)) +
       detailRow('时长', songDurationLabel(song)) +
       detailRow('来源', songSourceLabel(song)) +
       detailRow('歌词源', lyricSourceMode === 'custom' ? '自定义歌词' : (lyricsTimingSource === 'fallback' ? '占位歌词' : '原词')) +
       '</div>' +
       '<div class="detail-chip-row">' +
+      (detailLinkable ? detailChipButton('专辑详情', 'openAlbumDetailForSong(detailCommentSong)', '打开专辑详情') : '') +
+      (detailLinkable ? detailChipButton('歌手主页', 'openArtistDetailForSong(detailCommentSong)', '打开歌手主页') : '') +
       '<span class="detail-chip">' + escHtml(songSourceLabel(song)) + '</span>' +
       (isSongLiked(song) ? '<span class="detail-chip">红心喜欢</span>' : '') +
       (getCustomCoverForSong(song) ? '<span class="detail-chip">自定义封面</span>' : '') +
@@ -614,6 +679,52 @@ function openTrackDetailModal(type, songOverride) {
   }
   bindTrackDetailScrollers();
   openGsapModal(document.getElementById('track-detail-modal'));
+}
+function openAlbumDetailForSong(song) {
+  if (!song) { showToast('未找到专辑信息'); return; }
+  var provider = songProviderKey(song);
+  if (albumDetailUrlForSong(song) || provider === 'qq') {
+    openTrackDetailModal('album', song);
+    return;
+  }
+  if (provider !== 'kugou' && provider !== 'netease') {
+    showToast(albumDetailMissingText(song));
+    return;
+  }
+  // 部分曲目（首页推荐、歌单导入）只带专辑名没带 albumId，
+  // 这里按“歌名 + 专辑名”回搜一次补出 ID，找不到再提示。
+  showToast('正在查找专辑信息…');
+  resolveAlbumSongForDetail(song).then(function (found) {
+    if (found && albumDetailUrlForSong(found)) openTrackDetailModal('album', found);
+    else showToast(albumDetailMissingText(song));
+  }).catch(function () {
+    showToast(albumDetailMissingText(song));
+  });
+}
+function resolveAlbumSongForDetail(song) {
+  var provider = songProviderKey(song);
+  var keyword = [song && song.name, song && song.album].filter(Boolean).join(' ').trim();
+  if (!keyword) return Promise.resolve(null);
+  var url = provider === 'kugou'
+    ? '/api/kugou/search?keywords=' + encodeURIComponent(keyword) + '&limit=12'
+    : '/api/search?keywords=' + encodeURIComponent(keyword) + '&limit=12';
+  return apiJson(url).then(function (r) {
+    var songs = (r && r.songs) || [];
+    var albumWanted = normalizeArtistNameForMatch(song.album || '');
+    var nameWanted = normalizeArtistNameForMatch(song.name || '');
+    var fallback = null;
+    for (var i = 0; i < songs.length; i++) {
+      var candidate = songs[i];
+      if (!candidate || !albumDetailUrlForSong(candidate)) continue;
+      var albumActual = normalizeArtistNameForMatch(candidate.album || '');
+      if (albumWanted && albumActual && albumWanted === albumActual) {
+        // 同名专辑里优先挑歌名也一致的版本
+        if (!nameWanted || normalizeArtistNameForMatch(candidate.name || '') === nameWanted) return candidate;
+        if (!fallback) fallback = candidate;
+      }
+    }
+    return fallback;
+  });
 }
 function openArtistDetailForSong(song) {
   if (!song) { showToast('未找到歌手信息'); return; }
@@ -634,10 +745,12 @@ function openArtistDetailForSong(song) {
   }
 }
 function resolveArtistSongForDetail(song, artist) {
-  var provider = songProviderKey(song) === 'qq' ? 'qq' : 'netease';
-  var url = provider === 'qq'
+  var key = songProviderKey(song);
+  var url = key === 'qq'
     ? '/api/qq/search?keywords=' + encodeURIComponent(artist) + '&limit=8'
-    : '/api/search?keywords=' + encodeURIComponent(artist) + '&limit=10';
+    : (key === 'kugou'
+      ? '/api/kugou/search?keywords=' + encodeURIComponent(artist) + '&limit=10'
+      : '/api/search?keywords=' + encodeURIComponent(artist) + '&limit=10');
   return apiJson(url).then(function (r) {
     var songs = (r && r.songs) || [];
     for (var i = 0; i < songs.length; i++) {

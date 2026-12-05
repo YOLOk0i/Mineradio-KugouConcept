@@ -229,6 +229,15 @@ function claimCuefieldPreparedAudioForPlayback(media) {
   return true;
 }
 
+function releaseCuefieldPreparedGraphNodes(graph) {
+  if (!graph) return;
+  // Only the Cuefield-only nodes are released here; the shared source/analyser/
+  // gain nodes are owned by the playback graph teardown in audio-graph-controls.
+  [graph.filterNode, graph.bassNode, graph.midNode, graph.highNode,
+    graph.echoSendNode, graph.echoDelayNode, graph.echoFeedbackNode, graph.echoWetNode].forEach(function (node) {
+    try { if (node) node.disconnect(); } catch (_) { }
+  });
+}
 function disposeCuefieldPreparedAudioGraph(media) {
   var graph = media && media.__mineradioPreparedAudioGraph;
   if (!graph || graph.adopted) return;
@@ -407,7 +416,8 @@ function cuefieldCreatePreparedAudioGraph(media) {
     graph = {
       context: audioCtx, source: null, filterNode: null, bassNode: null, midNode: null, highNode: null,
       analyser: null, beatAnalyser: null, gainNode: null, echoSendNode: null,
-      echoDelayNode: null, echoFeedbackNode: null, echoWetNode: null, adopted: false
+      echoDelayNode: null, echoFeedbackNode: null, echoWetNode: null,
+      media: media, adopted: false, live: false
     };
     graph.source = audioCtx.createMediaElementSource(media);
     // A media element cannot be safely returned to direct-output mode after a

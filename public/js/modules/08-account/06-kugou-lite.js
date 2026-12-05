@@ -215,6 +215,7 @@ function kugouLocalDateStr() {
 // 自动签到助手设置（localStorage 持久化，参考 EchoMusic auto_check_in 插件）
 var KUGOU_AUTO_SETTINGS_KEY = 'mineradio_kugou_auto_plugin_v1';
 var KUGOU_AUTO_LOG_KEY = 'mineradio_kugou_auto_log_v1';
+var KUGOU_AUTO_RUNS_KEY = 'mineradio_kugou_auto_runs_v1';
 
 function loadKugouAutoSettings() {
   var defaults = { autoOnStartup: true, silent: false, enableAd: true, adCount: 8, adIntervalSec: 3, enableGrade: true, gradeMinutes: 30 };
@@ -290,9 +291,31 @@ function appendKugouAutoLog(text, ok) {
   renderKugouAutoLog();
 }
 
+function renderKugouAutoRuns(runs) {
+  return runs.map(function (run) {
+    var at = new Date(run.at || Date.now());
+    var time = String(at.getHours()).padStart(2, '0') + ':' +
+      String(at.getMinutes()).padStart(2, '0') + ':' + String(at.getSeconds()).padStart(2, '0');
+    var head = '<div class="lkcp-log-item ' + (run.ok ? 'ok' : 'fail') + '">' +
+      '<span class="lkcp-log-time">' + escHtml((run.date || '') + ' ' + time) + '</span>' +
+      escHtml(run.summary || '签到完成') + '</div>';
+    var detail = (run.steps || []).map(function (step) {
+      return '<div style="margin-left:12px;font-size:10px;line-height:1.6;opacity:.75">' +
+        escHtml((step.ok ? '✓ ' : '✕ ') + step.name + (step.detail ? ('：' + step.detail) : '')) +
+        '</div>';
+    }).join('');
+    return head + detail;
+  }).join('');
+}
+
 function renderKugouAutoLog() {
   var box = document.getElementById('lkcp-log');
   if (!box) return;
+  var runs = loadKugouAutoRuns();
+  if (runs.length) {
+    box.innerHTML = renderKugouAutoRuns(runs);
+    return;
+  }
   var list = [];
   try {
     list = JSON.parse(window.localStorage.getItem(KUGOU_AUTO_LOG_KEY) || '[]');
@@ -311,7 +334,29 @@ function renderKugouAutoLog() {
 
 function clearKugouAutoLog() {
   try { window.localStorage.removeItem(KUGOU_AUTO_LOG_KEY); } catch (error) { }
+  try { window.localStorage.removeItem(KUGOU_AUTO_RUNS_KEY); } catch (error) { }
   renderKugouAutoLog();
+}
+
+// 签到历史：按「一次运行」归档，保留最近 14 次，每次含各步骤明细。
+function appendKugouAutoRun(run) {
+  var list = [];
+  try {
+    list = JSON.parse(window.localStorage.getItem(KUGOU_AUTO_RUNS_KEY) || '[]');
+    if (!Array.isArray(list)) list = [];
+  } catch (error) { list = []; }
+  list.unshift(run);
+  if (list.length > 14) list.length = 14;
+  try { window.localStorage.setItem(KUGOU_AUTO_RUNS_KEY, JSON.stringify(list)); } catch (error) { }
+}
+
+function loadKugouAutoRuns() {
+  try {
+    var list = JSON.parse(window.localStorage.getItem(KUGOU_AUTO_RUNS_KEY) || '[]');
+    return Array.isArray(list) ? list : [];
+  } catch (error) {
+    return [];
+  }
 }
 
 // 全量签到流水线：每日权益（每日VIP+升级+听歌打卡）→ 广告任务 → 听歌时长上报
@@ -333,6 +378,10 @@ async function runKugouFullCheckin(options) {
   var okCount = 0;
   var failCount = 0;
   var summary = [];
+  var runSteps = [];
+  var pushStep = function (name, ok, detail) {
+    runSteps.push({ name: name, ok: ok !== false, detail: String(detail || '') });
+  };
   try {
     if (fullBtn) fullBtn.disabled = true;
     if (claimBtn) claimBtn.disabled = true;
@@ -340,8 +389,17 @@ async function runKugouFullCheckin(options) {
     // Step 1: 每日权益（每日 VIP + 升级奖励 + 听歌打卡）
     setProgress('正在领取每日权益…');
     var claim;
+    var playingForCheckin = (typeof currentCoverSong === 'function' ? currentCoverSong() : null) || null;
+    var checkinMixSongId = Number(
+      (playingForCheckin && (playingForCheckin.mixSongId || playingForCheckin.mixsongid || playingForCheckin.albumAudioId)) || 0
+    ) || 0;
     try {
-      claim = await apiJson('/api/kugou/vip/claim-day', { method: 'POST', timeoutMs: 30000 });
+      claim = await apiJson('/api/kugou/vip/claim-day', {
+        method: 'POST',
+        timeoutMs: 30000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(checkinMixSongId ? { mixsongid: checkinMixSongId } : {}),
+      });
     } catch (error) {
       claim = { ok: false, message: String((error && error.message) || error) };
     }
@@ -349,9 +407,11 @@ async function runKugouFullCheckin(options) {
       okCount++;
       summary.push(claim.message || '每日权益领取成功');
       appendKugouAutoLog('每日权益：' + (claim.message || '领取成功'), true);
+      pushStep('每日权益', true, claim.message);
     } else {
       failCount++;
       appendKugouAutoLog('每日权益：' + ((claim && claim.message) || '领取失败'), false);
+      pushStep('每日权益', false, (claim && claim.message) || '领取失败');
     }
     setProgress('');
 
@@ -382,8 +442,10 @@ async function runKugouFullCheckin(options) {
         okCount++;
         summary.push('广告任务 +' + got + ' 次');
         appendKugouAutoLog('广告任务：完成 ' + got + '/' + settings.adCount + (stopped ? '（' + stopped + '）' : ''), true);
+        pushStep('广告任务', true, '完成 ' + got + '/' + settings.adCount + (stopped ? '（' + stopped + '）' : ''));
       } else {
         appendKugouAutoLog('广告任务：' + (stopped || '无完成次数'), stopped === '已达上限');
+        pushStep('广告任务', stopped === '已达上限', stopped || '无完成次数');
       }
     }
     setProgress('');
@@ -406,15 +468,25 @@ async function runKugouFullCheckin(options) {
         okCount++;
         summary.push('时长上报 +' + settings.gradeMinutes + ' 分钟');
         appendKugouAutoLog('听歌时长：' + (g.message || '上报成功'), true);
+        pushStep('听歌时长', true, g.message || ('+' + settings.gradeMinutes + ' 分钟'));
       } else {
         failCount++;
         appendKugouAutoLog('听歌时长：' + ((g && g.message) || '上报失败'), false);
+        pushStep('听歌时长', false, (g && g.message) || '上报失败');
       }
     }
     setProgress('');
 
     var message = summary.length ? summary.join('，') : '本次没有可执行的任务';
     appendKugouAutoLog('签到完成：成功 ' + okCount + ' 项' + (failCount ? '，失败 ' + failCount + ' 项' : ''), failCount === 0);
+    appendKugouAutoRun({
+      at: Date.now(),
+      date: kugouLocalDateStr(),
+      steps: runSteps,
+      ok: failCount === 0,
+      summary: message,
+      silent: silent,
+    });
     if (!silent || !settings.silent) showToast(message);
     refreshKugouVipClaimStatus();
     return { ok: failCount === 0, message: message };
@@ -425,17 +497,44 @@ async function runKugouFullCheckin(options) {
   }
 }
 
-// 启动后自动签到：每天首次登录状态刷新时检查一次，未领取则静默执行全量签到。
+// 启动后自动签到：每天首次检测到未领取时静默执行全量签到。
+// 只有「当日全部任务成功」才写入已完成日期；失败保留重试机会（30 分钟内不重复打扰）。
 var kugouVipAutoClaimDate = '';
+var kugouVipAutoAttemptAt = 0;
+var KUGOU_AUTO_RETRY_MS = 30 * 60 * 1000;
+var kugouAutoWatcherTimer = null;
+var KUGOU_AUTO_WATCH_MS = 15 * 60 * 1000;
 
-async function maybeAutoClaimKugouDailyVip() {
+function kugouAutoToday() {
+  return kugouLocalDateStr();
+}
+
+// 跨午夜后清掉「今日已完成」标记，让第二天能重新签到。
+function resetKugouAutoClaimDateIfNeeded() {
+  var today = kugouAutoToday();
+  if (kugouVipAutoClaimDate && kugouVipAutoClaimDate !== today) {
+    kugouVipAutoClaimDate = '';
+    kugouVipAutoAttemptAt = 0;
+  }
+}
+
+async function maybeAutoClaimKugouDailyVip(options) {
+  var opts = options || {};
   if (!kugouLoginStatus || !kugouLoginStatus.loggedIn) return;
   if (kugouVipClaimBusy || kugouAutoBusy) return;
   var settings = loadKugouAutoSettings();
   if (!settings.autoOnStartup) return;
-  var today = kugouLocalDateStr();
+  resetKugouAutoClaimDateIfNeeded();
+  var today = kugouAutoToday();
   if (kugouVipAutoClaimDate === today) return;
-  kugouVipAutoClaimDate = today;
+  // 播放联动：后台巡检时只在正在播放的情况下补签，避免静默期无谓请求。
+  if (opts.requirePlaying) {
+    var isPlaying = typeof audio !== 'undefined' && audio && !audio.paused && !audio.ended;
+    if (!isPlaying) return;
+  }
+  var now = Date.now();
+  if (now - kugouVipAutoAttemptAt < KUGOU_AUTO_RETRY_MS) return;
+  kugouVipAutoAttemptAt = now;
   try {
     kugouVipClaimStatus = await apiJson('/api/kugou/vip/claim/status?t=' + Date.now());
   } catch (error) {
@@ -443,9 +542,31 @@ async function maybeAutoClaimKugouDailyVip() {
     return;
   }
   renderKugouClaimNode();
-  if (!kugouVipClaimStatus || kugouVipClaimStatus.claimedToday) return;
-  if (kugouVipClaimStatus.recordAvailable === false) return;
-  await runKugouFullCheckin({ silent: true });
+  if (kugouVipClaimStatus && kugouVipClaimStatus.claimedToday) {
+    kugouVipAutoClaimDate = today;
+    return;
+  }
+  if (kugouVipClaimStatus && kugouVipClaimStatus.recordAvailable === false) return;
+  var result = await runKugouFullCheckin({ silent: true });
+  if (result && result.ok) kugouVipAutoClaimDate = today;
+}
+
+// 后台巡检：每 15 分钟检查一次「跨天重置 + 播放中补签」，
+// 覆盖只在前台登录且长时间不重启的场景。
+function ensureKugouAutoWatcher() {
+  if (kugouAutoWatcherTimer) return;
+  kugouAutoWatcherTimer = setInterval(function () {
+    resetKugouAutoClaimDateIfNeeded();
+    maybeAutoClaimKugouDailyVip({ requirePlaying: true }).catch(function (e) {
+      console.warn('Kugou auto checkin watcher failed:', e);
+    });
+  }, KUGOU_AUTO_WATCH_MS);
+}
+
+if (typeof window !== 'undefined') {
+  setTimeout(function () {
+    try { ensureKugouAutoWatcher(); } catch (error) { }
+  }, 10000);
 }
 
 function renderKugouVipClaimPanel() {

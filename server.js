@@ -78,6 +78,10 @@ const {
   handleKugouSongUrl,
   handleKugouLyric,
   handleKugouGuessLike,
+  handleKugouSongComments,
+  handleKugouSendComment,
+  handleKugouAlbumDetail,
+  handleKugouArtistDetail,
   handleKugouUserPlaylists,
   handleKugouPlaylistTracks,
   handleKugouLikeCheck,
@@ -4989,6 +4993,87 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ---------- 酷狗评论（歌曲） ----------
+  if (pn === '/api/kugou/song/comments') {
+    try {
+      const requestBody = req.method === 'POST' ? await readRequestBody(req) : {};
+      const pickParam = (name) => requestBody[name] || url.searchParams.get(name) || '';
+      const mixSongId = String(
+        pickParam('mixsongid') || pickParam('mixSongId') || pickParam('albumAudioId') || pickParam('id')
+      ).trim();
+      if (req.method === 'POST') {
+        const result = await handleKugouSendComment({
+          content: requestBody.content || requestBody.text,
+          mixsongid: mixSongId,
+          specialId: requestBody.specialId || requestBody.special_id,
+          name: requestBody.name || requestBody.songName,
+        }, kugouCookie);
+        sendJSON(res, result, result && result.ok ? 200 : 400);
+        return;
+      }
+      if (!mixSongId) {
+        sendJSON(res, { provider: 'kugou', error: 'MISSING_MIXSONGID', comments: [] }, 400);
+        return;
+      }
+      const limit = Math.max(6, Math.min(50, parseInt(url.searchParams.get('limit') || '20', 10) || 20));
+      const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
+      const sortRaw = url.searchParams.get('sort');
+      const result = await handleKugouSongComments({
+        mixsongid: mixSongId,
+        page,
+        pagesize: limit,
+        sort: sortRaw == null ? undefined : Number(sortRaw) || 0,
+        debug: url.searchParams.get('debug') === '1',
+      }, kugouCookie);
+      const status = result && result.error === 'KUGOU_AUTH_REQUIRED' ? 401 : 200;
+      sendJSON(res, result, status);
+    } catch (err) {
+      console.error('[KugouSongComments]', err);
+      sendJSON(res, { provider: 'kugou', error: err.message, comments: [] }, 500);
+    }
+    return;
+  }
+
+  // ---------- 酷狗专辑详情 ----------
+  if (pn === '/api/kugou/album/detail') {
+    try {
+      const id = String(url.searchParams.get('id') || url.searchParams.get('albumId') || '').trim();
+      const limit = Math.max(1, Math.min(120, parseInt(url.searchParams.get('limit') || '60', 10) || 60));
+      if (!id) {
+        sendJSON(res, { provider: 'kugou', error: 'MISSING_ALBUM_ID', album: null, songs: [] }, 400);
+        return;
+      }
+      const result = await handleKugouAlbumDetail(id, limit, kugouCookie, {
+        debug: url.searchParams.get('debug') === '1',
+      });
+      sendJSON(res, result, result && result.error ? 502 : 200);
+    } catch (err) {
+      console.error('[KugouAlbumDetail]', err);
+      sendJSON(res, { provider: 'kugou', error: err.message, album: null, songs: [] }, 500);
+    }
+    return;
+  }
+
+  // ---------- 酷狗歌手详情 ----------
+  if (pn === '/api/kugou/artist/detail') {
+    try {
+      const id = String(url.searchParams.get('id') || url.searchParams.get('artistId') || '').trim();
+      const limit = Math.max(1, Math.min(80, parseInt(url.searchParams.get('limit') || '36', 10) || 36));
+      if (!id) {
+        sendJSON(res, { provider: 'kugou', error: 'MISSING_ARTIST_ID', artist: null, songs: [] }, 400);
+        return;
+      }
+      const result = await handleKugouArtistDetail(id, limit, kugouCookie, {
+        debug: url.searchParams.get('debug') === '1',
+      });
+      sendJSON(res, result, result && result.error ? 502 : 200);
+    } catch (err) {
+      console.error('[KugouArtistDetail]', err);
+      sendJSON(res, { provider: 'kugou', error: err.message, artist: null, songs: [] }, 500);
+    }
+    return;
+  }
+
   if (pn === '/api/qishui/login/qrcode') {
     try {
       const result = await qishuiQrLogin.createQrCode();
@@ -5373,7 +5458,9 @@ const server = http.createServer(async (req, res) => {
   if (pn === '/api/kugou/vip/claim-day') {
     try {
       const body = await readRequestBody(req).catch(() => ({}));
-      sendJSON(res, await handleKugouClaimDayVip(kugouCookie, body && body.date));
+      sendJSON(res, await handleKugouClaimDayVip(kugouCookie, body && body.date, {
+        mixsongid: body && (body.mixsongid || body.mixSongId || body.albumAudioId),
+      }));
     } catch (err) {
       console.error('[KugouVipClaimDay]', err);
       sendJSON(res, { provider: 'kugou', ok: false, error: err.message, message: '领取今日畅听权益失败' }, 500);

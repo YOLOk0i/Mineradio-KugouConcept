@@ -71,6 +71,18 @@ function replaceAudioElementForGraphRecovery(reason, opts) {
 function resetPlaybackAudioGraphForSourceSwitch(reason) {
   if (!audio) return;
   var preparedGraph = audio.__mineradioPreparedAudioGraph;
+  // A prepared graph that is already driving the live playback chain (its
+  // ownership was transferred by an earlier Cuefield handoff on this very
+  // element) must never be adopted a second time. The disconnect below tears
+  // down exactly those nodes, and re-adopting them publishes a graph whose
+  // objects still exist but whose output is no longer wired to the
+  // destination: the audio chain is dead while audioGraphHealthy() keeps
+  // returning true, so ensurePlaybackAudioGraph() never rebuilds it.
+  if (preparedGraph && preparedGraph.live) {
+    if (typeof releaseCuefieldPreparedGraphNodes === 'function') releaseCuefieldPreparedGraphNodes(preparedGraph);
+    try { delete audio.__mineradioPreparedAudioGraph; } catch (e) { }
+    preparedGraph = null;
+  }
   var previousSourceMedia = audioSourceMedia;
   var sourceUsesCapture = !!(source && source.__mineradioUsesCapture);
   var mediaElementChanged = !!(source && previousSourceMedia && previousSourceMedia !== audio);
@@ -101,6 +113,7 @@ function resetPlaybackAudioGraphForSourceSwitch(reason) {
     audioSourceMedia = audio;
     audio.__mineradioMediaSourceBound = true;
     preparedGraph.adopted = true;
+    preparedGraph.live = true;
     audioReady = true;
   }
 }
@@ -195,6 +208,14 @@ function initAudio() {
   beatFrequencyData.fill(0);
   beatTimeDomainData.fill(128);
   resetRealtimeBeatEngine();
+  // Rebuilding the graph from the globals supersedes any Cuefield prepared
+  // graph that used to drive this element. Drop the stale marker so a later
+  // source switch can never revive its disconnected nodes.
+  var supersededPreparedGraph = audio.__mineradioPreparedAudioGraph;
+  if (supersededPreparedGraph && supersededPreparedGraph.live) {
+    if (typeof releaseCuefieldPreparedGraphNodes === 'function') releaseCuefieldPreparedGraphNodes(supersededPreparedGraph);
+    try { delete audio.__mineradioPreparedAudioGraph; } catch (e) { }
+  }
   audioReady = true;
   applyAudioOutputDevice(audio);
   return true;

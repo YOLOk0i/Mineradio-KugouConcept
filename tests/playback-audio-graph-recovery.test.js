@@ -390,9 +390,105 @@ function testForcedCaptureWaitsForMediaReadyState() {
   assert.equal(audio.__mineradioQueueItemKey, 'queue-alpha');
 }
 
+function cuefieldPreparedGraph(context, media, overrides = {}) {
+  return {
+    context: context.audioCtx,
+    source: overrides.source || makeNode(context.audioCtx, 'media-element'),
+    filterNode: makeNode(context.audioCtx, 'filter'),
+    bassNode: makeNode(context.audioCtx, 'bass'),
+    midNode: makeNode(context.audioCtx, 'mid'),
+    highNode: makeNode(context.audioCtx, 'high'),
+    analyser: overrides.analyser || context.audioCtx.createAnalyser(),
+    beatAnalyser: overrides.beatAnalyser || context.audioCtx.createAnalyser(),
+    gainNode: overrides.gainNode || context.audioCtx.createGain(),
+    echoSendNode: null,
+    echoDelayNode: null,
+    echoFeedbackNode: null,
+    echoWetNode: null,
+    media,
+    adopted: false,
+    live: false,
+  };
+}
+
+function testSupersededCuefieldGraphIsNotReAdopted() {
+  const { context, audio } = makeHarness();
+  assert.equal(context.initAudio(), true);
+  // Simulate the state left behind by an earlier Cuefield handoff: the prepared
+  // graph became the live playback chain, so its nodes are the globals.
+  const adopted = cuefieldPreparedGraph(context, audio, {
+    source: context.source,
+    analyser: context.analyser,
+    beatAnalyser: context.beatAnalyser,
+    gainNode: context.gainNode,
+  });
+  adopted.adopted = true;
+  adopted.live = true;
+  audio.__mineradioPreparedAudioGraph = adopted;
+  const previousAnalyser = context.analyser;
+  const previousGain = context.gainNode;
+
+  context.resetPlaybackAudioGraphForSourceSwitch('test-stale-prepared-graph');
+
+  assert.equal(context.audioReady, false, 'a superseded Cuefield graph must not be re-published as healthy');
+  assert.equal(audio.__mineradioPreparedAudioGraph, undefined, 'stale prepared graph marker survived the source switch');
+  assert.equal(context.analyser, null, 'stale analyser reference survived the source switch');
+
+  assert.equal(context.initAudio(), true, 'initAudio did not rebuild the graph after the stale adoption was refused');
+  assert.notStrictEqual(context.analyser, previousAnalyser, 'rebuilt graph reused the disconnected analyser');
+  assert.notStrictEqual(context.gainNode, previousGain, 'rebuilt graph reused the disconnected gain node');
+  assert.ok(context.source.connections.includes(context.analyser), 'rebuilt graph did not reconnect its MediaElementSource');
+  assert.ok(context.gainNode.connections.includes(context.audioCtx.destination), 'rebuilt gain node is not wired to the destination');
+  assert.equal(context.audioReady, true);
+}
+
+function testFreshCuefieldGraphIsAdoptedOnHandoff() {
+  const { context } = makeHarness();
+  assert.equal(context.initAudio(), true);
+  const incoming = { paused: false, ended: false, currentTime: 0, src: 'https://local.invalid/audio?id=queue-beta' };
+  const prepared = cuefieldPreparedGraph(context, incoming);
+  prepared.adopted = true;
+  incoming.__mineradioPreparedAudioGraph = prepared;
+  incoming.__mineradioMediaSourceBound = true;
+
+  context.audio = incoming;
+  context.resetPlaybackAudioGraphForSourceSwitch('album-gapless-handoff');
+
+  assert.equal(context.audioReady, true, 'fresh prepared graph was not adopted on handoff');
+  assert.strictEqual(context.source, prepared.source);
+  assert.strictEqual(context.analyser, prepared.analyser);
+  assert.strictEqual(context.beatAnalyser, prepared.beatAnalyser);
+  assert.strictEqual(context.gainNode, prepared.gainNode);
+  assert.strictEqual(context.audioSourceMedia, incoming);
+  assert.equal(prepared.live, true, 'adopted graph was not marked as live');
+  assert.equal(incoming.__mineradioPreparedAudioGraph, prepared);
+}
+
+function testCuefieldPreparedGraphIsReleasedOnHandoffFailure() {
+  const { context } = makeHarness();
+  assert.equal(context.initAudio(), true);
+  const incoming = { paused: true, ended: false, currentTime: 0, src: 'https://local.invalid/audio?id=queue-gamma' };
+  const prepared = cuefieldPreparedGraph(context, incoming);
+  prepared.adopted = true;
+  incoming.__mineradioPreparedAudioGraph = prepared;
+
+  context.audio = incoming;
+  context.resetPlaybackAudioGraphForSourceSwitch('track-switch');
+
+  assert.equal(context.audioReady, true, 'prepared graph owned by the incoming deck was not adopted');
+  assert.strictEqual(context.source, prepared.source);
+
+  context.resetPlaybackAudioGraphForSourceSwitch('track-switch');
+  assert.equal(context.audioReady, false, 'already-live prepared graph was adopted a second time');
+  assert.equal(incoming.__mineradioPreparedAudioGraph, undefined);
+}
+
 testCaptureTrackSwitchCreatesFreshAudioLifetime();
 testFrozenClockDoesNotTriggerCaptureRebuild();
 testTwoAdvancingSilentSamplesTriggerCaptureRebuild();
 testTransientCaptureSourceFailureRetainsForcedCaptureRetry();
 testForcedCaptureWaitsForMediaReadyState();
+testSupersededCuefieldGraphIsNotReAdopted();
+testFreshCuefieldGraphIsAdoptedOnHandoff();
+testCuefieldPreparedGraphIsReleasedOnHandoffFailure();
 console.log('OK playback-audio-graph-recovery');

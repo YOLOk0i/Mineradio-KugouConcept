@@ -2076,7 +2076,8 @@ async function handleKugouVipClaimStatus(cookie) {
   };
 }
 
-async function handleKugouClaimDayVip(cookie, requestedDate) {
+async function handleKugouClaimDayVip(cookie, requestedDate, options) {
+  options = options || {};
   const auth = extractKugouAuth(cookie);
   if (!auth.playbackReady) {
     return {
@@ -2154,7 +2155,9 @@ async function handleKugouClaimDayVip(cookie, requestedDate) {
 
   // 听歌任务打卡（参考 EchoMusic auto_check_in 插件 /youth/v2/report/listen_song）：
   // 上报后每天可额外领取 1 天概念 VIP，与上方 receive_vip_listen_song 累计共 2 天。
+  // mixsongid 使用当前播放歌曲（比固定样本曲更贴近真实客户端行为），缺省时回退默认值。
   let listenTask = { ok: false, alreadyClaimed: false, message: '' };
+  const listenMixSongId = Number(options.mixsongid) > 0 ? Number(options.mixsongid) : 666075191;
   try {
     let listenPayload;
     try {
@@ -2163,7 +2166,7 @@ async function handleKugouClaimDayVip(cookie, requestedDate) {
         method: 'POST',
         cookie,
         params: { clientver: 10566 },
-        body: { mixsongid: 666075191 },
+        body: { mixsongid: listenMixSongId },
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': 'Android13-1070-10566-201-0-ReportPlaySongToServerProtocol-wifi',
@@ -2259,46 +2262,14 @@ function kugouGradeRsaEncryptHex(plain) {
   return crypto.publicEncrypt({ key, padding: crypto.constants.RSA_NO_PADDING }, padded).toString('hex').toUpperCase();
 }
 
-async function handleKugouGradeReport(cookie, minutes) {
+// lite v2 听歌等级账本：服务端 d_sec 结算有延迟，本地记一个只升不降的基线。
+const kugouGradeLedger = new Map();
+
+async function kugouGradeRequest(dataMap, cookie, clientVer) {
   const auth = extractKugouAuth(cookie);
-  if (!auth.playbackReady) {
-    return { provider: 'kugou', ok: false, loggedIn: false, error: 'KUGOU_AUTH_REQUIRED', message: '请先登录酷狗概念版' };
-  }
-  minutes = Math.max(1, Math.min(180, Number(minutes) || 30));
-  const dSec = 3600;
-  const diffSec = minutes * 60;
-  const yType = 0;
-  const mType = 0;
-  const clienttime = Math.floor(Date.now() / 1000);
-  const appId = '3116';
-  const clientVer = '10597';
-  const md5Hex = text => crypto.createHash('md5').update(text).digest('hex');
-  const innerMd5 = md5Hex(String(dSec) + String(diffSec) + String(yType) + String(mType));
-  let p;
-  try {
-    p = kugouGradeRsaEncryptHex(JSON.stringify({ token: auth.token || '', md5: innerMd5 }));
-  } catch (error) {
-    return { provider: 'kugou', ok: false, loggedIn: true, error: 'KUGOU_GRADE_RSA_FAILED', message: String((error && error.message) || error) };
-  }
-  const dataMap = {
-    mid: auth.mid,
-    type: 1,
-    uuid: auth.uuid || '-',
-    userid: Number(auth.userid) || 0,
-    d_sec: dSec,
-    diff_sec: diffSec,
-    y_type: yType,
-    m_type: mType,
-    p,
-    appid: appId,
-    clientver: clientVer,
-    clienttime,
-    key: md5Hex(appId + KUGOU_LITE_ANDROID_SALT + clientVer + clienttime),
-  };
   const url = 'http://userinfo.user.kugou.com/v2/get_grade_info?dfid=' + encodeURIComponent(auth.dfid || '-');
-  let payload;
   try {
-    payload = await requestJson(url, {
+    return await requestJson(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'text/plain; charset=ISO-8859-1',
@@ -2311,16 +2282,120 @@ async function handleKugouGradeReport(cookie, minutes) {
       timeoutMs: 12000,
     }, JSON.stringify(dataMap));
   } catch (error) {
-    if (error && error.body) payload = error.body;
-    else {
-      return { provider: 'kugou', ok: false, loggedIn: true, error: 'KUGOU_GRADE_REPORT_FAILED', message: String((error && error.message) || error) };
-    }
+    if (error && error.body) return error.body;
+    throw error;
+  }
+}
+
+// 查询模式（参考 KuGouMusicApi user_grade_info）：p = RSA({clienttime, userid})，
+// 返回 data.d_sec 即服务端真实累计听歌时长基线。
+async function fetchKugouGradeBaseline(auth, cookie) {
+  const appId = '3116';
+  const clientVer = '10597';
+  const clienttime = Math.floor(Date.now() / 1000);
+  const userid = Number(auth.userid) || 0;
+  const p = kugouGradeRsaEncryptHex(JSON.stringify({ clienttime, userid }));
+  const dataMap = {
+    mid: auth.mid,
+    type: 1,
+    uuid: auth.uuid || '-',
+    userid,
+    p,
+    appid: appId,
+    clientver: clientVer,
+    clienttime,
+    key: crypto.createHash('md5').update(appId + KUGOU_LITE_ANDROID_SALT + clientVer + clienttime).digest('hex'),
+  };
+  const payload = await kugouGradeRequest(dataMap, cookie, clientVer);
+  const data = (payload && (payload.data || payload)) || {};
+  const dSec = Number(data.d_sec);
+  return {
+    ok: !!(payload && (Number(payload.status) === 1 || payload.data)),
+    dSec: Number.isFinite(dSec) && dSec >= 0 ? Math.floor(dSec) : 0,
+    grade: Number(data.p_grade) || 0,
+    nextGrade: Number(data.p_next_grade) || 0,
+    gradePoint: Number(data.p_grade_point) || 0,
+    nextGradePoint: Number(data.p_next_grade_point) || 0,
+    message: String((payload && (payload.msg || payload.message)) || ''),
+  };
+}
+
+async function handleKugouGradeReport(cookie, minutes) {
+  const auth = extractKugouAuth(cookie);
+  if (!auth.playbackReady) {
+    return { provider: 'kugou', ok: false, loggedIn: false, error: 'KUGOU_AUTH_REQUIRED', message: '请先登录酷狗概念版' };
+  }
+  minutes = Math.max(1, Math.min(180, Number(minutes) || 30));
+  const diffSec = minutes * 60;
+  const yType = 0;
+  const mType = 0;
+  const clienttime = Math.floor(Date.now() / 1000);
+  const appId = '3116';
+  const clientVer = '10597';
+  const md5Hex = text => crypto.createHash('md5').update(text).digest('hex');
+  const userid = Number(auth.userid) || 0;
+
+  // 1. 先拿服务端真实累计基线，避免每次从固定值重报把累计时长冲掉。
+  const baseline = await fetchKugouGradeBaseline(auth, cookie).catch(() => null);
+  const ledgerKey = String(userid || 'anonymous');
+  const ledgerSec = Number(kugouGradeLedger.get(ledgerKey) || 0) || 0;
+  if (!baseline && !ledgerSec) {
+    return {
+      provider: 'kugou',
+      ok: false,
+      loggedIn: true,
+      error: 'KUGOU_GRADE_BASELINE_FAILED',
+      message: '无法读取服务端累计听歌时长基线，本次未上报',
+    };
+  }
+  const dSec = Math.max(baseline ? baseline.dSec : 0, ledgerSec);
+
+  // 2. 再按 d_sec + diff_sec 增量上报。
+  const innerMd5 = md5Hex(String(dSec) + String(diffSec) + String(yType) + String(mType));
+  let p;
+  try {
+    p = kugouGradeRsaEncryptHex(JSON.stringify({ token: auth.token || '', md5: innerMd5 }));
+  } catch (error) {
+    return { provider: 'kugou', ok: false, loggedIn: true, error: 'KUGOU_GRADE_RSA_FAILED', message: String((error && error.message) || error) };
+  }
+  const dataMap = {
+    mid: auth.mid,
+    type: 1,
+    uuid: auth.uuid || '-',
+    userid,
+    d_sec: dSec,
+    diff_sec: diffSec,
+    y_type: yType,
+    m_type: mType,
+    p,
+    appid: appId,
+    clientver: clientVer,
+    clienttime,
+    key: md5Hex(appId + KUGOU_LITE_ANDROID_SALT + clientVer + clienttime),
+  };
+  let payload;
+  try {
+    payload = await kugouGradeRequest(dataMap, cookie, clientVer);
+  } catch (error) {
+    return { provider: 'kugou', ok: false, loggedIn: true, error: 'KUGOU_GRADE_REPORT_FAILED', message: String((error && error.message) || error) };
   }
   const ok = !!(payload && (Number(payload.status) === 1 || payload.data));
+  if (ok) kugouGradeLedger.set(ledgerKey, dSec + diffSec);
+  const nextTotal = dSec + diffSec;
   const message = ok
-    ? '听歌时长上报成功（+' + minutes + ' 分钟）'
+    ? '听歌时长上报成功（+' + minutes + ' 分钟，累计 ' + Math.floor(nextTotal / 60) + ' 分钟）'
     : String((payload && (payload.msg || payload.error || payload.message)) || '时长上报未确认');
-  return { provider: 'kugou', ok, loggedIn: true, minutes, message };
+  return {
+    provider: 'kugou',
+    ok,
+    loggedIn: true,
+    minutes,
+    minutesBefore: Math.floor(dSec / 60),
+    minutesAfter: Math.floor(nextTotal / 60),
+    grade: baseline && baseline.grade || 0,
+    baselineSource: baseline && baseline.ok ? 'server' : 'ledger',
+    message,
+  };
 }
 
 async function getKugouLoginInfo(cookie) {
@@ -2904,10 +2979,683 @@ async function handleKugouGuessLike(cookie, limit) {
   return { provider: 'kugou', loggedIn: true, songs: [], error: 'KUGOU_GUESS_EMPTY', updatedAt: Date.now() };
 }
 
+// ====================================================================
+//  评论 / 专辑 / 歌手（对齐 KuGouMusicApi 的 mcomment 与 kmr openapi 协议）
+//  参考：EchoMusic 新版评论、专辑详情、歌手主页
+// ====================================================================
+const KUGOU_COMMENT_CODE_SONG = 'fc4be23b4e972707f36b8a828a93ba8a';
+const KUGOU_COMMENT_CODE_ALBUM = '94f1792ced1df89aa68a7939eaf2efca';
+const KUGOU_COMMENT_CODE_PLAYLIST = 'ca53b96fe5a1d9c22d71c8f522ef7c4f';
+
+function kugouCommentCode(type) {
+  if (type === 'album') return KUGOU_COMMENT_CODE_ALBUM;
+  if (type === 'playlist') return KUGOU_COMMENT_CODE_PLAYLIST;
+  return KUGOU_COMMENT_CODE_SONG;
+}
+
+// 概念版（lite）token 在 openapi.kugou.com 的 kmr 系列接口上是否放行并不稳定：
+// 先按 lite 平台请求，被鉴权类错误拒绝后用标准版 appid/clientver 再试一次。
+async function kugouDualPlatformRequest(path, opts) {
+  opts = opts || {};
+  try {
+    return await kugouGatewayRequest(path, Object.assign({}, opts, { platform: 'lite' }));
+  } catch (error) {
+    const body = error && error.body;
+    const message = String((error && error.message) || '');
+    const code = Number(body && (body.error_code || body.err_code || body.code)) || 0;
+    const authish = !body || code === 20010 || code === 20017 || code === 20028
+      || /signature|token|userid|login|登录|auth/i.test(message);
+    if (!authish) throw error;
+    console.warn('[KugouDualPlatform] lite 被拒，回退标准版:', path, message || code);
+    const standard = Object.assign({}, opts);
+    delete standard.platform;
+    return kugouGatewayRequest(path, standard);
+  }
+}
+
+function kugouCommentTimeValue(raw) {
+  if (raw == null || raw === '') return 0;
+  if (typeof raw === 'number') return raw < 1e12 ? raw * 1000 : raw;
+  const text = String(raw).trim();
+  if (!text) return 0;
+  if (/^\d+$/.test(text)) {
+    const n = Number(text);
+    return n < 1e12 ? n * 1000 : n;
+  }
+  const parsed = Date.parse(text.replace(/-/g, '/'));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function kugouPickCommentList(payload) {
+  const data = (payload && (payload.data || payload)) || {};
+  const candidates = [
+    data.list,
+    data.comments,
+    data.comment_list,
+    data.hot_list,
+    payload && payload.list,
+    payload && payload.comments,
+    data.data && data.data.list,
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    if (Array.isArray(candidates[i])) return candidates[i];
+  }
+  return [];
+}
+
+function mapKugouCommentItem(item) {
+  item = item || {};
+  const user = item.user && typeof item.user === 'object' ? item.user : {};
+  const content = String(item.content || item.comment_content || item.msg || item.text || '').trim();
+  if (!content) return null;
+  const avatar = item.user_pic || item.user_avatar || item.avatar
+    || user.pic || user.avatar || user.pic_url || '';
+  return {
+    id: String(item.id || item.comment_id || item.cid || ''),
+    tid: String(item.tid || item.id || ''),
+    content,
+    likedCount: Number(item.like_count || item.likecount || item.likes || item.praise_num || item.praise_count || 0) || 0,
+    replyCount: Number(item.reply_num || item.reply_count || item.sub_comment_count || 0) || 0,
+    time: kugouCommentTimeValue(item.addtime || item.add_time || item.create_time || item.time || item.timestamp),
+    specialId: String(item.special_id || item.specialid || item.special_child_id || ''),
+    mixSongId: String(item.mixsongid || item.album_audio_id || ''),
+    isHot: Number(item.is_hot || item.hot || 0) > 0,
+    user: {
+      id: String(item.userid || item.user_id || item.kugouid || user.userid || user.id || ''),
+      nickname: stripKugouHtml(item.user_name || item.username || item.nickname || user.nickname || user.name || '音乐用户'),
+      avatar,
+    },
+  };
+}
+
+async function kugouFetchCommentPage(params, cookie) {
+  params = params || {};
+  const auth = extractKugouAuth(cookie);
+  if (!auth.playbackReady) throw new Error('KUGOU_AUTH_REQUIRED');
+  const type = params.type === 'album' || params.type === 'playlist' ? params.type : 'song';
+  const page = Math.max(1, Math.min(200, Number(params.page) || 1));
+  const pagesize = Math.max(1, Math.min(50, Number(params.pagesize) || 30));
+  const code = kugouCommentCode(type);
+  const query = {
+    need_show_image: 1,
+    p: page,
+    pagesize,
+    show_classify: 1,
+    show_hotword_list: 1,
+    code,
+  };
+  let pathname;
+  if (type === 'song') {
+    const mixSongId = String(params.mixsongid || params.mixSongId || params.albumAudioId || params.id || '').trim();
+    if (!mixSongId) throw new Error('MISSING_MIXSONGID');
+    query.mixsongid = mixSongId;
+    query.extdata = '0';
+    pathname = '/mcomment/v1/cmtlist';
+  } else {
+    const specialId = String(params.specialId || params.special_id || params.id || '').trim();
+    if (!specialId) throw new Error('MISSING_RESOURCE_ID');
+    query.childrenid = specialId;
+    pathname = type === 'album' ? '/m.comment.service/v1/cmtlist' : '/m.comment.service/v1/cmtlist';
+  }
+  if (params.sort != null) query.sort = Number(params.sort) || 0;
+  const json = await kugouDualPlatformRequest(pathname, {
+    method: 'POST',
+    cookie,
+    params: query,
+    headers: { 'Content-Type': 'application/json' },
+  });
+  const data = (json && json.data) || {};
+  const rawList = kugouPickCommentList(json);
+  const comments = rawList.map(mapKugouCommentItem).filter(Boolean);
+  const first = rawList[0] || {};
+  // /mcomment/v1/cmtlist 是扁平结构：count / childrenid / maxPage 都在顶层。
+  const totalRaw = json && (json.count != null ? json.count
+    : (json.combine_count != null ? json.combine_count
+      : (json.total != null ? json.total : (data.total != null ? data.total : data.total_count))));
+  return {
+    provider: 'kugou',
+    type,
+    page,
+    pagesize,
+    total: Number(totalRaw) || 0,
+    maxPage: Number(json && json.maxPage) || 0,
+    comments,
+    resolvedSpecialId: String(
+      (json && json.childrenid) || data.childrenid
+      || first.special_child_id || first.special_id || ''
+    ),
+    resolvedName: stripKugouHtml(first.special_child_name || first.song_show_text || first.childrenname || ''),
+    rawStatus: json && json.status,
+    ...(params.debug ? {
+      rawKeys: Object.keys(json || {}),
+      rawFirst: rawList[0] || null,
+      rawMeta: data,
+    } : {}),
+  };
+}
+
+async function handleKugouSongComments(params, cookie) {
+  params = params || {};
+  const auth = extractKugouAuth(cookie);
+  if (!auth.playbackReady) {
+    return {
+      provider: 'kugou',
+      comments: [],
+      error: 'KUGOU_AUTH_REQUIRED',
+      message: '请先登录酷狗概念版',
+    };
+  }
+  try {
+    return await kugouFetchCommentPage(Object.assign({}, params, { type: 'song' }), cookie);
+  } catch (error) {
+    return {
+      provider: 'kugou',
+      comments: [],
+      error: String((error && error.message) || 'KUGOU_COMMENTS_FAILED'),
+      message: '评论载入失败',
+    };
+  }
+}
+
+// 发送歌曲评论：酷狗需要 special_id（childrenid）+ 歌曲名，只在有 mixsongid 时
+// 先用单页评论列表反查这两个字段。
+async function handleKugouSendComment(opts, cookie) {
+  opts = opts || {};
+  const auth = extractKugouAuth(cookie);
+  if (!auth.playbackReady) {
+    return { provider: 'kugou', ok: false, error: 'KUGOU_AUTH_REQUIRED', message: '请先登录酷狗概念版' };
+  }
+  const content = String(opts.content || '').trim();
+  if (!content) {
+    return { provider: 'kugou', ok: false, error: 'COMMENT_CONTENT_REQUIRED', message: '评论内容不能为空' };
+  }
+  if (content.length > 280) {
+    return { provider: 'kugou', ok: false, error: 'COMMENT_TOO_LONG', message: '评论内容过长' };
+  }
+  const mixSongId = String(opts.mixsongid || opts.mixSongId || opts.albumAudioId || '').trim();
+  let specialId = String(opts.specialId || opts.special_id || '').trim();
+  let name = String(opts.name || opts.songName || '').trim();
+  let resolvedFrom = 'payload';
+  if ((!specialId || !name) && mixSongId) {
+    try {
+      const probe = await kugouFetchCommentPage({ type: 'song', mixsongid: mixSongId, page: 1, pagesize: 1 }, cookie);
+      specialId = specialId || probe.resolvedSpecialId;
+      name = name || probe.resolvedName;
+      resolvedFrom = 'comment-list';
+    } catch (error) {
+      console.warn('[KugouCommentSend] 反查 special_id 失败:', error.message);
+    }
+  }
+  if (!specialId) {
+    return {
+      provider: 'kugou',
+      ok: false,
+      error: 'KUGOU_COMMENT_RESOURCE_UNRESOLVED',
+      message: '无法解析评论资源 ID，请刷新后重试',
+    };
+  }
+
+  const clienttime = Math.floor(Date.now() / 1000);
+  const payloadData = JSON.stringify({
+    data: {
+      content,
+      album_audio_id: mixSongId || undefined,
+      title: '',
+      extdata: '',
+      images: [],
+    },
+  });
+  const query = {
+    r: 'commentsv3/add',
+    code: KUGOU_COMMENT_CODE_SONG,
+    childrenid: specialId,
+    childrenname: name,
+    kugouid: Number(auth.userid) || 0,
+    ver: 6,
+    clienttoken: auth.token || '',
+    appid: KUGOU_LITE_APPID,
+    clientver: KUGOU_LITE_CLIENTVER,
+    mid: auth.mid,
+    clienttime,
+    key: crypto.createHash('md5')
+      .update(`${KUGOU_LITE_APPID}${KUGOU_LITE_ANDROID_SALT}${KUGOU_LITE_CLIENTVER}${clienttime}${auth.mid}${payloadData}`)
+      .digest('hex'),
+    uuid: '-',
+    dfid: auth.dfid || '-',
+  };
+  const u = new URL('/index.php', KUGOU_GATEWAY);
+  Object.keys(query).forEach(key => {
+    if (query[key] !== undefined && query[key] !== null && query[key] !== '') {
+      u.searchParams.set(key, String(query[key]));
+    }
+  });
+  const headers = Object.assign({}, KUGOU_HEADERS, {
+    'User-Agent': KUGOU_GATEWAY_UA,
+    'x-router': 'm.comment.service.kugou.com',
+    'Content-Type': 'application/json; charset=UTF-8',
+    dfid: auth.dfid || '-',
+    mid: auth.mid,
+    clienttime: String(clienttime),
+    'kg-rc': '1',
+    'kg-thash': '5d816a0',
+    'kg-rec': '1',
+    'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+    Cookie: buildKugouRequestCookie(cookie),
+  });
+  let payload;
+  try {
+    payload = await requestJson(u.toString(), {
+      method: 'POST',
+      headers,
+      timeoutMs: 15000,
+    }, payloadData);
+  } catch (error) {
+    if (error && error.body) payload = error.body;
+    else {
+      return {
+        provider: 'kugou',
+        ok: false,
+        error: 'KUGOU_COMMENT_SEND_FAILED',
+        message: String((error && error.message) || error),
+      };
+    }
+  }
+  const body = payload || {};
+  const status = Number(body.status);
+  const ok = status === 1 || Number(body.err_code) === 0;
+  return {
+    provider: 'kugou',
+    ok,
+    success: ok,
+    created: ok,
+    mixSongId,
+    specialId,
+    resolvedFrom,
+    code: body.err_code != null ? body.err_code : body.error_code,
+    message: String(body.msg || body.error || body.message || (ok ? '评论已发布' : '评论发布失败')),
+  };
+}
+
+// 专辑曲目 / 歌手单曲可能嵌在多层结构里，统一递归捞「看起来像歌曲」的对象。
+function collectKugouSongNodes(value, out, depth, seen) {
+  out = out || [];
+  depth = depth || 0;
+  if (value == null || depth > 6) return out;
+  if (Array.isArray(value)) {
+    value.forEach(item => collectKugouSongNodes(item, out, depth + 1, seen));
+    return out;
+  }
+  if (typeof value !== 'object') return out;
+  seen = seen || new Set();
+  if (seen.has(value)) return out;
+  seen.add(value);
+  const hash = value.hash || value.FileHash || value.filehash || value.file_hash;
+  const name = value.songname || value.song_name || value.audio_name || value.name
+    || value.SongName || value.filename;
+  const idLike = value.mixsongid != null || value.album_audio_id != null
+    || value.audio_id != null || value.audioid != null;
+  if (name && (hash || idLike) && typeof name === 'string') {
+    out.push(value);
+    return out;
+  }
+  Object.keys(value).forEach(key => collectKugouSongNodes(value[key], out, depth + 1, seen));
+  return out;
+}
+
+function mapKugouAlbumAudioItem(item) {
+  item = item || {};
+  const singers = Array.isArray(item.singerinfo) ? item.singerinfo
+    : (Array.isArray(item.authors) ? item.authors
+      : (Array.isArray(item.Singers) ? item.Singers : []));
+  const normalizedSingers = singers.map(s => ({
+    id: s.id || s.author_id || s.SingerId || s.singerid || '',
+    name: stripKugouHtml(s.name || s.author_name || s.SingerName || s.singer_name || ''),
+  })).filter(s => s.name);
+  const artistLabel = normalizedSingers.map(s => s.name).join(' / ');
+  const mixSongId = item.mixsongid != null ? String(item.mixsongid)
+    : (item.album_audio_id != null ? String(item.album_audio_id)
+      : (item.audioid != null ? String(item.audioid)
+        : (item.audio_id != null ? String(item.audio_id) : '')));
+  const durationRaw = Number(item.duration || item.timelen || item.timelength || item.time_length || 0) || 0;
+  const mapped = mapKugouSearchItem(Object.assign({}, item, {
+    FileHash: item.hash || item.FileHash || item.filehash,
+    SongName: stripKugouFileName(
+      item.songname || item.song_name || item.audio_name || item.name || item.SongName || item.filename,
+      artistLabel
+    ),
+    SingerName: item.singername || item.singer_name || item.SingerName || item.author_name || artistLabel,
+    Singers: normalizedSingers,
+    AlbumID: item.album_id || item.AlbumID || (item.albuminfo && item.albuminfo.id),
+    MixSongID: mixSongId,
+    EMixSongID: item.album_audio_id ? String(item.album_audio_id) : mixSongId,
+    AlbumName: item.album_name || item.AlbumName || (item.albuminfo && item.albuminfo.name),
+    Image: item.cover || item.img || item.album_cover || item.album_img || item.Image
+      || (item.trans_param && item.trans_param.union_cover),
+    // 酷狗时长字段在不同链路里是毫秒或秒，>10000 一律按毫秒处理。
+    Duration: durationRaw > 10000 ? Math.round(durationRaw / 1000) : durationRaw,
+    Privilege: item.privilege != null ? item.privilege
+      : (item.media_privilege != null ? item.media_privilege : item.Privilege),
+  }));
+  if (!mapped.hash && item.hash) mapped.hash = String(item.hash);
+  if (!mapped.albumId && item.album_id) mapped.albumId = String(item.album_id);
+  if (!mapped.artistId && normalizedSingers[0]) mapped.artistId = normalizedSingers[0].id;
+  return mapped;
+}
+
+function mapKugouSongNodeList(value, limit) {
+  const nodes = collectKugouSongNodes(value);
+  const out = [];
+  const seen = new Set();
+  for (const node of nodes) {
+    const song = mapKugouAlbumAudioItem(node);
+    if (!song.name) continue;
+    const key = (song.hash || song.mixSongId || song.id || '').toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(song);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+// /v1/album_audio/lite 与 /kmr/v1/audio_group/author 返回的是「音频组」结构：
+// { base:{audio_id,audio_name,album_audio_id,album_id}, authors:[...],
+//   audio_info:{hash,hash_128,hash_320,hash_flac,duration...}, album_info, trans_param }
+function mapKugouAudioGroup(item) {
+  item = item || {};
+  const base = item.base || {};
+  const album = item.album_info || {};
+  const transParam = item.trans_param || {};
+  const authors = Array.isArray(item.authors) ? item.authors
+    : (Array.isArray(base.authors) ? base.authors : []);
+  const audioInfo = item.audio_info && !Array.isArray(item.audio_info) ? item.audio_info
+    : (Array.isArray(item.audio_info) ? (item.audio_info[0] || {}) : {});
+  const hash = String(audioInfo.hash_128 || audioInfo.hash || audioInfo.hash_320 || '').trim();
+  const artists = authors.map(a => ({
+    id: String(a.author_id || a.id || ''),
+    name: stripKugouHtml(a.author_name || a.name || ''),
+  })).filter(a => a.name);
+  return {
+    provider: 'kugou',
+    source: 'kugou',
+    type: 'kugou',
+    id: hash || String(base.album_audio_id || ''),
+    hash,
+    fileHash: hash,
+    albumId: String(base.album_id || album.album_id || ''),
+    album_id: String(base.album_id || album.album_id || ''),
+    mixSongId: String(base.album_audio_id || ''),
+    albumAudioId: String(base.album_audio_id || ''),
+    album_audio_id: String(base.album_audio_id || ''),
+    audioId: String(base.audio_id || ''),
+    name: stripKugouHtml(base.audio_name || base.name || ''),
+    artist: artists.map(a => a.name).join(' / ') || stripKugouHtml(base.author_name || ''),
+    artists,
+    artistId: artists[0] ? artists[0].id : '',
+    album: stripKugouHtml(album.album_name || base.album_name || ''),
+    cover: kugouCoverUrl(
+      transParam.union_cover || album.album_cover || album.sizable_cover || base.album_cover || '',
+      240
+    ),
+    duration: Number(audioInfo.duration) || 0,
+    popularity: Number(base.heat || album.heat || 0) || 0,
+    kugouRank: null,
+    fee: 0,
+    privilege: 0,
+    playable: !!hash,
+    hqHash: String(audioInfo.hash_320 || ''),
+    sqHash: String(audioInfo.hash_flac || ''),
+    resHash: String(audioInfo.hash_high || ''),
+  };
+}
+
+function mapKugouSongPayload(data, limit) {
+  const items = Array.isArray(data) ? data
+    : (data && (Array.isArray(data.list) ? data.list
+      : (Array.isArray(data.songs) ? data.songs
+        : (Array.isArray(data.data) ? data.data : [])))) || [];
+  const grouped = items.some(item => item && item.base && (item.audio_info || item.authors));
+  if (!grouped) return mapKugouSongNodeList(data, limit);
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    const song = mapKugouAudioGroup(item);
+    if (!song.name) continue;
+    const key = (song.hash || song.mixSongId || song.id || '').toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(song);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function kugouAlbumAuthors(album) {
+  album = album || {};
+  const authors = Array.isArray(album.authors) ? album.authors
+    : (Array.isArray(album.author) ? album.author : []);
+  return authors.map(a => ({
+    id: String(a.author_id || a.id || ''),
+    name: stripKugouHtml(a.author_name || a.name || ''),
+  })).filter(a => a.name);
+}
+
+async function handleKugouAlbumDetail(albumId, limit, cookie, options) {
+  options = options || {};
+  const id = String(albumId || '').trim();
+  const num = Math.max(1, Math.min(120, Number(limit) || 60));
+  if (!id) return { provider: 'kugou', error: 'MISSING_ALBUM_ID', album: null, songs: [] };
+  const auth = extractKugouAuth(cookie);
+  if (!auth.playbackReady) {
+    return { provider: 'kugou', error: 'KUGOU_AUTH_REQUIRED', album: null, songs: [] };
+  }
+  const numericId = /^\d+$/.test(id) ? Number(id) : id;
+  let info = null;
+  let infoError = '';
+  try {
+    const json = await kugouDualPlatformRequest('/kmr/v2/albums', {
+      method: 'POST',
+      cookie,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-router': 'openapi.kugou.com',
+        'kg-tid': '255',
+      },
+      body: {
+        data: [{ album_id: numericId }],
+        is_buy: 0,
+        fields: 'album_id,album_name,publish_date,sizable_cover,intro,language,is_publish,heat,type,quality,authors,exclusive,author_name,trans_param',
+      },
+    });
+    const data = json && json.data;
+    info = Array.isArray(data) ? (data[0] || null) : (data && (data.album || data.info)) || data || null;
+  } catch (error) {
+    infoError = String((error && error.message) || error);
+    console.warn('[KugouAlbumDetail] info:', infoError);
+  }
+  let songs = [];
+  let songError = '';
+  let rawSongDebug = null;
+  try {
+    const json = await kugouDualPlatformRequest('/v1/album_audio/lite', {
+      method: 'POST',
+      cookie,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-router': 'openapi.kugou.com',
+        'kg-tid': '255',
+      },
+      body: { album_id: numericId, is_buy: 0, page: 1, pagesize: num },
+    });
+    if (options.debug) {
+      const data = json && json.data;
+      const firstItem = Array.isArray(data) ? data[0] : (data && (data.list || data.songs) && (data.list || data.songs)[0]);
+      rawSongDebug = firstItem ? { keys: Object.keys(firstItem), sample: firstItem } : { dataKeys: Object.keys(data || {}) };
+    }
+    songs = mapKugouSongPayload(json && json.data, num);
+  } catch (error) {
+    songError = String((error && error.message) || error);
+    console.warn('[KugouAlbumDetail] songs:', songError);
+  }
+  if (!songs.length && !info) {
+    return {
+      provider: 'kugou',
+      error: 'KUGOU_ALBUM_DETAIL_FAILED',
+      message: infoError || songError || '专辑详情不可用',
+      album: null,
+      songs: [],
+    };
+  }
+  const artists = kugouAlbumAuthors(info);
+  const transParam = (info && info.trans_param) || {};
+  return {
+    provider: 'kugou',
+    album: {
+      provider: 'kugou',
+      id,
+      albumId: id,
+      name: stripKugouHtml((info && (info.album_name || info.name)) || '') || (songs[0] && songs[0].album) || '未知专辑',
+      artist: artists.map(a => a.name).join(' / ')
+        || stripKugouHtml((info && info.author_name) || '')
+        || (songs[0] && songs[0].artist) || '',
+      artists,
+      cover: kugouCoverUrl(
+        (info && (info.sizable_cover || info.cover || info.img || info.album_cover))
+        || transParam.union_cover || (songs[0] && songs[0].cover) || '',
+        240
+      ),
+      releaseDate: (info && (info.publish_date || info.publish_time)) || '',
+      trackCount: Number((info && (info.song_count || info.track_count || info.count)) || songs.length) || songs.length,
+      intro: stripKugouHtml((info && (info.intro || info.description)) || ''),
+      language: (info && info.language) || '',
+    },
+    songs,
+    total: songs.length,
+    warning: infoError || songError || '',
+    ...(options.debug ? { rawInfo: info, rawSongs: rawSongDebug } : {}),
+  };
+}
+
+async function handleKugouArtistDetail(artistId, limit, cookie, options) {
+  options = options || {};
+  const id = String(artistId || '').trim();
+  const num = Math.max(1, Math.min(80, Number(limit) || 36));
+  if (!id) return { provider: 'kugou', error: 'MISSING_ARTIST_ID', artist: null, songs: [] };
+  const auth = extractKugouAuth(cookie);
+  if (!auth.playbackReady) {
+    return { provider: 'kugou', error: 'KUGOU_AUTH_REQUIRED', artist: null, songs: [] };
+  }
+  const numericId = /^\d+$/.test(id) ? Number(id) : id;
+  let info = null;
+  let infoError = '';
+  try {
+    const json = await kugouDualPlatformRequest('/kmr/v3/author', {
+      method: 'POST',
+      cookie,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-router': 'openapi.kugou.com',
+        'kg-tid': '36',
+      },
+      body: { author_id: numericId },
+    });
+    const data = json && json.data;
+    info = Array.isArray(data) ? (data[0] || null) : (data && (data.author || data.info)) || data || null;
+  } catch (error) {
+    infoError = String((error && error.message) || error);
+    console.warn('[KugouArtistDetail] info:', infoError);
+  }
+  const clienttime = Math.floor(Date.now() / 1000);
+  let songs = [];
+  let songError = '';
+  let rawSongDebug = null;
+  try {
+    const json = await kugouDualPlatformRequest('/kmr/v1/audio_group/author', {
+      method: 'POST',
+      cookie,
+      baseURL: 'https://openapi.kugou.com',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-router': 'openapi.kugou.com',
+        'kg-tid': '220',
+      },
+      body: {
+        appid: KUGOU_LITE_APPID,
+        clientver: KUGOU_LITE_CLIENTVER,
+        mid: auth.mid,
+        clienttime,
+        key: crypto.createHash('md5')
+          .update(`${KUGOU_LITE_APPID}${KUGOU_LITE_ANDROID_SALT}${KUGOU_LITE_CLIENTVER}${clienttime}`)
+          .digest('hex'),
+        author_id: numericId,
+        pagesize: num,
+        page: 1,
+        sort: 1,
+        area_code: 'all',
+      },
+    });
+    if (options.debug) {
+      const data = json && json.data;
+      const firstItem = Array.isArray(data) ? data[0] : (data && (data.list || data.songs) && (data.list || data.songs)[0]);
+      rawSongDebug = firstItem ? { keys: Object.keys(firstItem), sample: firstItem } : { dataKeys: Object.keys(data || {}) };
+    }
+    songs = mapKugouSongPayload(json && json.data, num);
+  } catch (error) {
+    songError = String((error && error.message) || error);
+    console.warn('[KugouArtistDetail] songs:', songError);
+  }
+  // 歌手单曲是扁平结构，缺少 author_id 时用请求的歌手 ID 兜底，
+  // 保证列表里的歌手名/跳转不会退化成"未知歌手"。
+  const resolvedArtistName = stripKugouHtml((info && (info.author_name || info.name)) || '');
+  songs.forEach(song => {
+    if (!song.artistId) song.artistId = id;
+    if (!song.artist && resolvedArtistName) song.artist = resolvedArtistName;
+    if (!song.artists || !song.artists.length) {
+      song.artists = [{ id: song.artistId, name: song.artist || resolvedArtistName || '' }];
+    }
+  });
+  if (!songs.length && !info) {
+    return {
+      provider: 'kugou',
+      error: 'KUGOU_ARTIST_DETAIL_FAILED',
+      message: infoError || songError || '歌手详情不可用',
+      artist: null,
+      songs: [],
+    };
+  }
+  const artist = info || {};
+  return {
+    provider: 'kugou',
+    artist: {
+      provider: 'kugou',
+      id,
+      name: stripKugouHtml(artist.author_name || artist.name || artist.nickname || '')
+        || (songs[0] && songs[0].artist) || '未知歌手',
+      avatar: kugouCoverUrl(
+        artist.sizable_avatar || artist.avatar || artist.pic || artist.img || artist.author_avatar || '',
+        240
+      ),
+      brief: stripKugouHtml(artist.intro || artist.description || artist.brief || ''),
+      musicSize: Number(artist.music_size || artist.song_count || artist.audio_count || 0) || songs.length,
+      albumSize: Number(artist.album_size || artist.album_count || 0) || 0,
+      area: artist.area_name || artist.country || '',
+      birthday: artist.birthday || '',
+    },
+    songs,
+    total: songs.length,
+    warning: infoError || songError || '',
+    ...(options.debug ? { rawInfo: info, rawSongs: rawSongDebug } : {}),
+  };
+}
+
 module.exports = {
   handleKugouSearch,
   handleKugouSongUrl,
   handleKugouLyric,
+  handleKugouSongComments,
+  handleKugouSendComment,
+  handleKugouAlbumDetail,
+  handleKugouArtistDetail,
   handleKugouGuessLike,
   handleKugouUserPlaylists,
   handleKugouPlaylistTracks,
